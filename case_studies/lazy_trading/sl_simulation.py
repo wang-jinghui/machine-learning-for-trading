@@ -826,6 +826,12 @@ def simulate_wf(X, params, reduce_test=True, test_size=126, n_jobs=None,
                  exit_reason，exit_reason ∈ {expired, end_of_data}）
         splits : list[(train_idx, test_idx)]（WalkForward 原始折位索引）
 
+    Notes
+    -----
+    成本不在本函数内扣：对返回结果调用 :func:`apply_transaction_costs`
+    可得净收益 ``daily_net`` 与净组合 ``mpt_net``（折首日一次扣，不进入
+    优化器）。
+
     对拍示例::
 
         fix = simulate_fixed(X, params, test_size=126, conditions=[], verbose=False)
@@ -894,6 +900,102 @@ def simulate_wf(X, params, reduce_test=True, test_size=126, n_jobs=None,
 
     return {"mpt": mpt, "legs": legs, "daily": pd.DataFrame(rows),
             "epochs": pd.DataFrame(epochs), "splits": splits}
+
+
+def _rebalance_notionals(legs: list[Portfolio]) -> tuple[np.ndarray, np.ndarray]:
+    """每折相对上一折的买入/卖出名义额（权重合计为 1 时两者相等）。
+
+    首折从空仓建仓：买入 = sum(weights)，卖出 = 0，因此只收买入成本。
+    资产集变化时按 union 对齐，缺席资产权重按 0 处理（清仓/新开仓）。
+    """
+    buys, sells = [], []
+    prev_w, prev_a = np.array([]), np.array([])
+    for k, leg in enumerate(legs):
+        a = np.asarray(leg.assets)
+        w = np.asarray(leg.weights, dtype=float)
+        if not np.isfinite(w).all():
+            raise ValueError(f"leg {k} 权重含 NaN，无法计成本")
+        common = np.union1d(prev_a, a)
+        w_old = np.zeros(len(common))
+        w_new = np.zeros(len(common))
+        w_old[np.isin(common, prev_a)] = prev_w
+        w_new[np.isin(common, a)] = w
+        dw = w_new - w_old
+        buys.append(float(np.clip(dw, 0, None).sum()))
+        sells.append(float(np.clip(-dw, 0, None).sum()))
+        prev_w, prev_a = w, a
+    return np.asarray(buys), np.asarray(sells)
+
+
+def apply_transaction_costs(result: dict, buy_cost: float,
+                            sell_cost: float) -> dict:
+    """对 ``simulate_wf`` 的返回事后扣交易成本（每折首日一次性扣除）。
+
+    与 ``Portfolio(transaction_costs=...)`` 的区别：后者按 ``sum(c*|Δw|)``
+    计算且**每日**减一次（日频输入需把一次性成本除以持有天数）；本函数按
+    每折实际买卖名义额在折首日扣一次，不进入优化器，也不改变毛收益。
+
+    Parameters
+    ----------
+    result : dict
+        ``simulate_wf`` / ``simulate_fixed`` 的返回，需含 ``legs`` /
+        ``daily`` / ``epochs``。
+    buy_cost : float
+        买入单边费率。股票保守口径：佣金 0.025% + 过户费 0.002% = 0.027%。
+    sell_cost : float
+        卖出单边费率。股票保守口径：佣金 0.025% + 印花税 0.1% +
+        过户费 0.002% = 0.127%。
+
+    Returns
+    -------
+    dict
+        在原 result 基础上新增四个键：
+
+        * ``turnover`` : pd.Series，每折单边换手 = max(买入, 卖出) 名义额，
+          索引为各折 entry 日；首折从空仓建仓，值为买入名义额（通常 1.0）；
+        * ``cost`` : pd.Series，每折成本率 ``buy*buy_cost + sell*sell_cost``；
+        * ``daily_net`` : DataFrame，原 daily 加 ``cost`` / ``ret_net`` /
+          ``net_global_net`` 三列；
+        * ``mpt_net`` : MultiPeriodPortfolio，由每折净收益重建，可直接
+          ``summary()`` 取净口径指标。注意其中每折只有 1 个合成资产，
+          ``Avg nb of Assets`` 无意义，只看收益/风险指标。
+
+    Notes
+    -----
+    成本在折首日按 ``(1-cost)*(1+ret)-1`` 扣；未提供摊到全折的选项，
+    按“折首日一次扣”的确认口径执行。
+    """
+    legs = result["legs"]
+    daily = result["daily"].copy()
+    epochs = result["epochs"]
+
+    buys, sells = _rebalance_notionals(legs)
+    cost = buys * float(buy_cost) + sells * float(sell_cost)
+    turnover = np.maximum(buys, sells)
+
+    daily["cost"] = 0.0
+    for k in range(len(legs)):
+        mask = (daily["epoch"] == k) & (daily["day_in_epoch"] == 1)
+        daily.loc[mask, "cost"] = cost[k]
+    daily["ret_net"] = (1.0 - daily["cost"]) * (1.0 + daily["ret"]) - 1.0
+    daily["net_global_net"] = (1.0 + daily["ret_net"]).cumprod()
+
+    net_legs = []
+    for k, leg in enumerate(legs):
+        m = daily["epoch"] == k
+        net_legs.append(Portfolio(
+            X=pd.DataFrame({"net": daily.loc[m, "ret_net"].to_numpy(dtype=float)},
+                           index=pd.DatetimeIndex(daily.loc[m, "date"])),
+            weights=np.array([1.0]), compounded=True, name=leg.name))
+
+    idx = pd.Index(epochs["entry"], name="entry")
+    return {
+        **result,
+        "turnover": pd.Series(turnover, index=idx),
+        "cost": pd.Series(cost, index=idx),
+        "daily_net": daily,
+        "mpt_net": MultiPeriodPortfolio(net_legs, compounded=True),
+    }
 
 
 # ---------------------------------------------------------------------------
